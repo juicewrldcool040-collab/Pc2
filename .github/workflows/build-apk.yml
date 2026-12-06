@@ -1,0 +1,443 @@
+# FreeCloudPC Android app — everything in one file.
+# Put this file in your repo at:  .github/workflows/build-apk.yml
+# GitHub then builds FreeCloudPC.apk automatically (Actions tab -> latest run -> Artifacts).
+
+name: Build FreeCloudPC APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Write app source code
+        run: |
+          cat > settings.gradle.kts <<'FCPC_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FreeCloudPC"
+          include(":app")
+          FCPC_EOF
+
+          cat > build.gradle.kts <<'FCPC_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+          }
+          FCPC_EOF
+
+          cat > gradle.properties <<'FCPC_EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          FCPC_EOF
+
+          mkdir -p app
+          cat > app/build.gradle.kts <<'FCPC_EOF'
+          plugins {
+              id("com.android.application")
+          }
+
+          android {
+              namespace = "com.freecloudpc.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.freecloudpc.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      // Signed with the debug key so the APK installs without extra setup.
+                      // For Play Store publishing, create your own signing key.
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          FCPC_EOF
+
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'FCPC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">FreeCloudPC</string>
+          </resources>
+          FCPC_EOF
+
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/styles.xml <<'FCPC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:statusBarColor">@android:color/black</item>
+                  <item name="android:navigationBarColor">@android:color/black</item>
+                  <item name="android:colorAccent">#38BDF8</item>
+              </style>
+          </resources>
+          FCPC_EOF
+
+          mkdir -p app/src/main/java/com/freecloudpc/app
+          cat > app/src/main/java/com/freecloudpc/app/MainActivity.java <<'FCPC_EOF'
+          package com.freecloudpc.app;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.view.View;
+          import android.view.WindowInsets;
+          import android.view.WindowInsetsController;
+          import android.view.WindowManager;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceError;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          /**
+           * FreeCloudPC — opens your FreeCloudPC desktop full-screen.
+           *
+           * First launch asks for your server address (e.g. freecloudpc.tail1234.ts.net).
+           * Press Back at any time for the menu: reload, change server, open Tailscale, exit.
+           */
+          public class MainActivity extends Activity {
+
+              private static final String PREFS = "freecloudpc";
+              private static final String KEY_SERVER = "server";
+              private static final String TAILSCALE_PKG = "com.tailscale.ipn";
+              private static final String VNC_PARAMS =
+                      "/vnc.html?autoconnect=true&resize=remote&reconnect=true&reconnect_delay=2000";
+
+              private WebView web;
+              private boolean errorShown = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.BLACK);
+                  FrameLayout root = new FrameLayout(this);
+                  root.addView(web, new FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                  setContentView(root);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setLoadWithOverviewMode(true);
+                  s.setUseWideViewPort(true);
+                  s.setBuiltInZoomControls(false);
+                  s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+
+                  web.setWebChromeClient(new WebChromeClient());
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                          errorShown = false;
+                      }
+
+                      @Override
+                      public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                          if (request.isForMainFrame()) {
+                              showConnectionError(String.valueOf(error.getDescription()));
+                          }
+                      }
+                  });
+
+                  if (savedInstanceState != null) {
+                      web.restoreState(savedInstanceState);
+                  } else {
+                      String server = prefs().getString(KEY_SERVER, null);
+                      if (server == null) {
+                          askForServer(true);
+                      } else {
+                          load(server);
+                      }
+                  }
+              }
+
+              // ---------------------------------------------------------------- loading
+
+              private SharedPreferences prefs() {
+                  return getSharedPreferences(PREFS, MODE_PRIVATE);
+              }
+
+              private static String buildUrl(String server) {
+                  String s = server.trim();
+                  if (!s.startsWith("http://") && !s.startsWith("https://")) s = "https://" + s;
+                  if (s.contains("/vnc.html")) return s;
+                  while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+                  return s + VNC_PARAMS;
+              }
+
+              private void load(String server) {
+                  web.loadUrl(buildUrl(server));
+              }
+
+              // ---------------------------------------------------------------- dialogs
+
+              private void askForServer(boolean firstRun) {
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  int pad = (int) (20 * getResources().getDisplayMetrics().density);
+                  box.setPadding(pad, pad / 2, pad, 0);
+
+                  TextView hint = new TextView(this);
+                  hint.setText("Enter the address your FreeCloudPC setup printed, e.g.\nfreecloudpc.tail1234.ts.net\n\nMake sure Tailscale is on.");
+                  box.addView(hint);
+
+                  final EditText input = new EditText(this);
+                  input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  input.setHint("freecloudpc.tailXXXX.ts.net");
+                  input.setSingleLine(true);
+                  input.setText(prefs().getString(KEY_SERVER, ""));
+                  box.addView(input);
+
+                  AlertDialog.Builder b = new AlertDialog.Builder(this)
+                          .setTitle(firstRun ? "Welcome to FreeCloudPC" : "Server address")
+                          .setView(box)
+                          .setCancelable(!firstRun)
+                          .setPositiveButton("Connect", (d, w) -> {
+                              String v = input.getText().toString().trim();
+                              if (v.isEmpty()) {
+                                  askForServer(firstRun);
+                                  return;
+                              }
+                              prefs().edit().putString(KEY_SERVER, v).apply();
+                              load(v);
+                          });
+                  if (firstRun) {
+                      b.setNeutralButton("Open Tailscale", (d, w) -> {
+                          openTailscale();
+                          askForServer(true);
+                      });
+                  } else {
+                      b.setNegativeButton("Cancel", null);
+                  }
+                  b.show();
+              }
+
+              private void showConnectionError(String detail) {
+                  if (errorShown || isFinishing()) return;
+                  errorShown = true;
+                  new AlertDialog.Builder(this)
+                          .setTitle("Can't reach FreeCloudPC")
+                          .setMessage("Check that Tailscale is switched on and your server is running.\n\n(" + detail + ")")
+                          .setCancelable(false)
+                          .setPositiveButton("Retry", (d, w) -> {
+                              errorShown = false;
+                              String server = prefs().getString(KEY_SERVER, null);
+                              if (server != null) load(server); else askForServer(true);
+                          })
+                          .setNeutralButton("Open Tailscale", (d, w) -> {
+                              errorShown = false;
+                              openTailscale();
+                          })
+                          .setNegativeButton("Change server", (d, w) -> {
+                              errorShown = false;
+                              askForServer(false);
+                          })
+                          .show();
+              }
+
+              private void showMenu() {
+                  String[] items = {"Reload", "Change server", "Open Tailscale", "Exit"};
+                  new AlertDialog.Builder(this)
+                          .setTitle("FreeCloudPC")
+                          .setItems(items, (d, which) -> {
+                              switch (which) {
+                                  case 0: web.reload(); break;
+                                  case 1: askForServer(false); break;
+                                  case 2: openTailscale(); break;
+                                  case 3: finish(); break;
+                              }
+                          })
+                          .show();
+              }
+
+              private void openTailscale() {
+                  Intent i = getPackageManager().getLaunchIntentForPackage(TAILSCALE_PKG);
+                  try {
+                      if (i != null) {
+                          startActivity(i);
+                      } else {
+                          startActivity(new Intent(Intent.ACTION_VIEW,
+                                  Uri.parse("market://details?id=" + TAILSCALE_PKG)));
+                      }
+                  } catch (ActivityNotFoundException e) {
+                      startActivity(new Intent(Intent.ACTION_VIEW,
+                              Uri.parse("https://play.google.com/store/apps/details?id=" + TAILSCALE_PKG)));
+                  }
+              }
+
+              // -------------------------------------------------------------- lifecycle
+
+              @Override
+              public void onBackPressed() {
+                  showMenu();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) goFullscreen();
+              }
+
+              @SuppressWarnings("deprecation")
+              private void goFullscreen() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      getWindow().setDecorFitsSystemWindows(false);
+                      WindowInsetsController c = getWindow().getInsetsController();
+                      if (c != null) {
+                          c.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                          c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                      }
+                  } else {
+                      getWindow().getDecorView().setSystemUiVisibility(
+                              View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                      | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                      | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                      | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                      | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                      | View.SYSTEM_UI_FLAG_FULLSCREEN);
+                  }
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
+                  web.saveState(outState);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  web.onPause();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  web.onResume();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  web.destroy();
+                  super.onDestroy();
+              }
+          }
+          FCPC_EOF
+
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'FCPC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <!-- Lets the app detect and open the Tailscale app (Android 11+) -->
+              <queries>
+                  <package android:name="com.tailscale.ipn" />
+              </queries>
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:roundIcon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|smallestScreenSize|uiMode"
+                      android:screenOrientation="sensorLandscape"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          FCPC_EOF
+
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'FCPC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp" android:height="48dp"
+              android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#0F172A" android:pathData="M0,0h48v48h-48z"/>
+              <path android:fillColor="#38BDF8" android:pathData="M10.5,24a7.5,7.5 0 1,0 15,0a7.5,7.5 0 1,0 -15,0z"/>
+              <path android:fillColor="#38BDF8" android:pathData="M16.5,20a9.5,9.5 0 1,0 19,0a9.5,9.5 0 1,0 -19,0z"/>
+              <path android:fillColor="#38BDF8" android:pathData="M27,25a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0z"/>
+              <path android:fillColor="#38BDF8" android:pathData="M14,24h20v7.5h-20z"/>
+              <path android:fillColor="#0F172A" android:strokeColor="#FFFFFF" android:strokeWidth="1.5" android:pathData="M16,28h16v10h-16z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22.5,38h3v2.5h-3z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M19,40.5h10v1.5h-10z"/>
+          </vector>
+          FCPC_EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk FreeCloudPC.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FreeCloudPC-apk
+          path: FreeCloudPC.apk
